@@ -4,3 +4,9 @@ venv
 __pycache__/
 *.pyc
 fridayscripts-linux.tar.gz
+state/
+fridayscripts-state/
+*.sqlite*
+*.db
+*.db-*
+publisher.lock
