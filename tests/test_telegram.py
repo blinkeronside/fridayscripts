@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from datetime import datetime, timezone
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -108,23 +109,58 @@ class ConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             try:
                 os.chdir(directory)
-                with patch.dict(os.environ, ENV, clear=True), patch.object(app, "Bot") as bot:
+                with patch.dict(os.environ, {**ENV, "FRIDAY_STATE_DIR": directory}, clear=True), patch.object(app, "Bot") as bot:
                     with self.assertLogs(app.logger, level="INFO") as logs:
                         self.assertEqual(app.cli(["--check", "--no-dotenv"]), 0)
                     bot.assert_not_called()
-                    self.assertIn("19:10:00+05:00", "\n".join(logs.output))
+                    self.assertIn("10:00:00+05:00", "\n".join(logs.output))
                     self.assertTrue(app.select_photo(datetime(2026, 2, 6)).is_absolute())
             finally:
                 os.chdir(previous)
+
+    def test_A18_readonly_existing_and_missing_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "calendar.sqlite3"
+            env = dict(ENV, FRIDAY_STATE_DIR=directory)
+            with patch.dict(os.environ, env, clear=True), patch.object(app, "Bot") as bot:
+                self.assertEqual(app.cli(["--check", "--no-dotenv"]), 0)
+                self.assertEqual(list(path.parent.iterdir()), [])
+                app.Calendar(path, config().timezone).close()
+                original = path.read_bytes()
+                self.assertEqual(app.cli(["--check", "--no-dotenv"]), 0)
+                self.assertEqual(original, path.read_bytes())
+                self.assertEqual(list(path.parent.iterdir()), [path])
+                os.environ["FRIDAY_TIMEZONE"] = "UTC"
+                self.assertEqual(app.cli(["--check", "--no-dotenv"]), 1)
+                path.unlink()
+                (path.parent / "publisher.lock").write_bytes(b"initialized")
+                self.assertEqual(app.cli(["--check", "--no-dotenv"]), 1)
+                bot.assert_not_called()
+
+    def test_unit_state_and_hardening(self):
+        unit = (app.BASE_DIR / "deploy/fridayscripts.service").read_text(encoding="utf-8").splitlines()
+        for line in ("StateDirectory=fridayscripts", "StateDirectoryMode=0700",
+                     "ProtectSystem=strict", "ProtectHome=true", "NoNewPrivileges=true",
+                     "PrivateTmp=true", "UMask=0077", "TimeoutStopSec=120"):
+            self.assertIn(line, unit)
+
+    def test_A18_state_path(self):
+        for value in ("", "relative", "/opt/fridayscripts/data"):
+            with patch.dict(os.environ, dict(ENV, FRIDAY_STATE_DIR=value), clear=True):
+                with self.assertRaises(app.ConfigError):
+                    app.load_config(use_dotenv=False)
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.dict(os.environ, dict(ENV, STATE_DIRECTORY=directory, FRIDAY_STATE_DIR="relative"), clear=True):
+                self.assertEqual(app.load_config(use_dotenv=False).state_dir, Path(directory))
 
     def test_next_friday_before_and_after_deadline(self):
         tz = ZoneInfo("Asia/Yekaterinburg")
         trigger = app.friday_trigger(tz)
         cases = (
-            (datetime(2026, 10, 1, 12, tzinfo=tz), datetime(2026, 10, 2, 19, 10, tzinfo=tz)),
-            (datetime(2026, 10, 2, 19, 9, tzinfo=tz), datetime(2026, 10, 2, 19, 10, tzinfo=tz)),
-            (datetime(2026, 10, 2, 19, 11, tzinfo=tz), datetime(2026, 10, 9, 19, 10, tzinfo=tz)),
-            (datetime(2026, 10, 1, 22, tzinfo=timezone.utc), datetime(2026, 10, 2, 19, 10, tzinfo=tz)),
+            (datetime(2026, 10, 1, 12, tzinfo=tz), datetime(2026, 10, 2, 10, 0, tzinfo=tz)),
+            (datetime(2026, 10, 2, 9, 59, tzinfo=tz), datetime(2026, 10, 2, 10, 0, tzinfo=tz)),
+            (datetime(2026, 10, 2, 10, 1, tzinfo=tz), datetime(2026, 10, 9, 10, 0, tzinfo=tz)),
+            (datetime(2026, 10, 1, 22, tzinfo=timezone.utc), datetime(2026, 10, 2, 10, 0, tzinfo=tz)),
         )
         for now, expected in cases:
             with self.subTest(now=now):
@@ -147,11 +183,12 @@ class ConfigTests(unittest.TestCase):
         env.update(ENV)
         env["PYTHONIOENCODING"] = "utf-8"
         with tempfile.TemporaryDirectory() as directory:
+            env["FRIDAY_STATE_DIR"] = directory
             command = [sys.executable, str(app.BASE_DIR / "TelegramMain.py"), "--check", "--no-dotenv"]
             result = subprocess.run(command, cwd=directory, env=env, capture_output=True,
                                     text=True, encoding="utf-8", timeout=15)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("19:10:00+05:00", result.stderr)
+            self.assertIn("10:00:00+05:00", result.stderr)
             self.assertNotIn(FAKE_TOKEN, result.stderr)
             del env["ADMIN_ID"]
             result = subprocess.run(command, cwd=directory, env=env, capture_output=True,
@@ -171,11 +208,12 @@ class ConfigTests(unittest.TestCase):
             try:
                 raise RuntimeError("https://api.telegram.org/bot" + FAKE_TOKEN + "/sendPhoto")
             except RuntimeError:
-                log.error("Next: 2026-10-02T19:10:00+05:00", exc_info=True)
+                log.error("Next: 2026-10-02T10:00:00+05:00", exc_info=True)
             output = stream.getvalue()
             self.assertNotIn(FAKE_TOKEN, output)
+            self.assertNotIn("api.telegram.org", output)
             self.assertIn("[REDACTED]", output)
-            self.assertIn("19:10:00+05:00", output)
+            self.assertIn("10:00:00+05:00", output)
         finally:
             log.removeHandler(handler)
             log.propagate = True
@@ -185,6 +223,14 @@ class PublicationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.config = config()
         self.bot = fake_bot()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.config = replace(self.config, state_dir=Path(tmp.name))
+        self.path = Path(tmp.name) / "calendar.sqlite3"
+        self.now = datetime(2027, 1, 8, 10, tzinfo=self.config.timezone)
+        self.cal = app.Calendar(self.path, self.config.timezone, lambda: self.now)
+        self.addCleanup(self.cal.close)
+        self.bot.send_photo.return_value = SimpleNamespace(message_id=42)
 
     async def test_success_notifies_only_after_telegram_response(self):
         sequence = []
@@ -192,14 +238,15 @@ class PublicationTests(unittest.IsolatedAsyncioTestCase):
         async def photo(**kwargs):
             self.assertFalse(kwargs["photo"].closed)
             sequence.append("photo")
-            return "confirmed"
+            return SimpleNamespace(message_id=42)
 
         async def message(**kwargs):
             sequence.append("notification")
 
         self.bot.send_photo.side_effect = photo
         self.bot.send_message.side_effect = message
-        self.assertEqual(await app.post_photo(self.bot, self.config), "confirmed")
+        await app.Publisher(self.bot, self.config, self.cal).run_job()
+        self.assertEqual(self.cal.get(1).status, "sent")
         self.assertEqual(sequence, ["photo", "notification"])
         self.bot.send_photo.assert_awaited_once()
         self.assertEqual(self.bot.send_message.call_args.kwargs["chat_id"], self.config.admin_id)
@@ -209,9 +256,8 @@ class PublicationTests(unittest.IsolatedAsyncioTestCase):
         error = TimedOut(FAKE_TOKEN)
         self.bot.send_photo.side_effect = error
         with self.assertLogs(app.logger, level="ERROR") as logs:
-            with self.assertRaises(TimedOut) as caught:
-                await app.post_photo(self.bot, self.config)
-        self.assertIs(caught.exception, error)
+            await app.Publisher(self.bot, self.config, self.cal).run_job()
+        self.assertEqual(self.cal.get(1).status, "unknown")
         self.bot.send_photo.assert_awaited_once()
         self.bot.send_message.assert_awaited_once()
         text = self.bot.send_message.call_args.kwargs["text"]
@@ -221,15 +267,16 @@ class PublicationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_explicit_rejection_is_distinct_from_network_timeout(self):
         self.bot.send_photo.side_effect = BadRequest("rejected")
-        with self.assertRaises(BadRequest):
-            await app.post_photo(self.bot, self.config)
+        await app.Publisher(self.bot, self.config, self.cal).run_job()
+        self.assertEqual(self.cal.get(1).status, "failed")
         self.assertIn("отклонил", self.bot.send_message.call_args.kwargs["text"])
         self.bot.send_photo.assert_awaited_once()
 
     async def test_success_notification_error_never_republishes(self):
         self.bot.send_message.side_effect = Forbidden(FAKE_TOKEN)
         with self.assertLogs(app.logger, level="ERROR") as logs:
-            self.assertEqual(await app.post_photo(self.bot, self.config), "photo-response")
+            await app.Publisher(self.bot, self.config, self.cal).run_job()
+            self.assertEqual(self.cal.get(1).status, "sent")
         self.bot.send_photo.assert_awaited_once()
         self.bot.send_message.assert_awaited_once()
         self.assertIn("успех публикации", "\n".join(logs.output))
@@ -239,8 +286,8 @@ class PublicationTests(unittest.IsolatedAsyncioTestCase):
         self.bot.send_photo.side_effect = TimedOut(FAKE_TOKEN)
         self.bot.send_message.side_effect = Forbidden(FAKE_TOKEN)
         with self.assertLogs(app.logger, level="ERROR") as logs:
-            with self.assertRaises(TimedOut):
-                await app.post_photo(self.bot, self.config)
+            await app.Publisher(self.bot, self.config, self.cal).run_job()
+            self.assertEqual(self.cal.get(1).status, "unknown")
         self.assertIn("ошибка публикации", "\n".join(logs.output))
         self.assertNotIn(FAKE_TOKEN, "\n".join(logs.output))
         self.bot.send_photo.assert_awaited_once()
@@ -253,17 +300,22 @@ class PublicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(caught.exception, error)
 
     async def test_date_selection_uses_configured_timezone(self):
-        # UTC is still Thursday here, while the configured date is already Friday.
-        local_now = datetime(2026, 10, 2, 1, tzinfo=self.config.timezone)
-        with patch.object(app, "datetime") as clock, patch.object(app, "select_photo", wraps=app.select_photo) as select:
-            clock.now.return_value = local_now
-            await app.post_photo(self.bot, self.config)
-            clock.now.assert_called_once_with(self.config.timezone)
-            select.assert_called_once_with(local_now)
+        self.now = datetime(2027, 1, 8, 5, tzinfo=timezone.utc)
+        with patch.object(app, "select_photo", wraps=app.select_photo) as select:
+            await app.Publisher(self.bot, self.config, self.cal).run_job()
+            select.assert_called_once_with(self.now.astimezone(self.config.timezone).date())
+
+    async def test_transport_propagates_original_photo_failure(self):
+        error = TimedOut(FAKE_TOKEN)
+        self.bot.send_photo.side_effect = error
+        with self.assertRaises(TimedOut) as caught:
+            await app.send_photo(self.bot, self.config.channel_id, app.select_photo(self.now))
+        self.assertIs(caught.exception, error)
+        self.assertTrue(self.bot.send_photo.call_args.kwargs["photo"].closed)
 
     async def test_job_failure_is_contained_at_scheduler_boundary(self):
         self.bot.send_photo.side_effect = TimedOut(FAKE_TOKEN)
-        publisher = app.Publisher(self.bot, self.config)
+        publisher = app.Publisher(self.bot, self.config, self.cal)
         with self.assertLogs(app.logger, level="ERROR"):
             await publisher.run_job()
         self.assertFalse(publisher.active_tasks)
@@ -276,10 +328,10 @@ class PublicationTests(unittest.IsolatedAsyncioTestCase):
         async def photo(**kwargs):
             entered.set()
             await release.wait()
-            return "confirmed"
+            return SimpleNamespace(message_id=42)
 
         self.bot.send_photo.side_effect = photo
-        publisher = app.Publisher(self.bot, self.config)
+        publisher = app.Publisher(self.bot, self.config, self.cal)
         scheduler = app.create_scheduler(publisher, self.config)
         job = scheduler.get_job("friday_photo")
         self.assertEqual(job.max_instances, 1)
@@ -312,7 +364,7 @@ class PublicationTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.Event().wait()
 
         self.bot.send_photo.side_effect = photo
-        publisher = app.Publisher(self.bot, self.config)
+        publisher = app.Publisher(self.bot, self.config, self.cal)
         scheduler = app.create_scheduler(publisher, self.config)
         scheduler.start()
         job = asyncio.create_task(publisher.run_job())
@@ -322,24 +374,29 @@ class PublicationTests(unittest.IsolatedAsyncioTestCase):
         await job
         self.bot.send_photo.assert_awaited_once()
         self.bot.send_message.assert_not_awaited()
+        self.assertEqual(self.cal.get(1).status, "unknown")
 
     async def test_main_starts_scheduler_notifies_and_closes_bot(self):
         stop = asyncio.Event()
+        self.bot.delete_webhook = AsyncMock(return_value=True)
+        self.bot.get_updates = AsyncMock()
+        self.config = replace(self.config, state_dir=self.path.parent / "startup")
         context = MagicMock()
         context.__aenter__ = AsyncMock(return_value=self.bot)
         context.__aexit__ = AsyncMock(return_value=False)
 
         async def startup_message(**kwargs):
-            self.assertIn("Следующая публикация", kwargs["text"])
-            self.assertIn("19:10:00+05:00", kwargs["text"])
             stop.set()
+            self.assertIn("Следующая публикация", kwargs["text"])
+            self.assertIn("10:00:00+05:00", kwargs["text"])
 
         self.bot.send_message.side_effect = startup_message
         restore = MagicMock()
         request = SimpleNamespace(shutdown=AsyncMock())
         with patch.object(app, "Bot", return_value=context), patch.object(app, "HTTPXRequest", return_value=request), \
                 patch.object(app, "install_signal_handlers", return_value=restore):
-            await app.main(self.config, stop)
+            await asyncio.wait_for(app.main(self.config, stop), 5)
+        self.bot.delete_webhook.assert_awaited_once_with(drop_pending_updates=True)
         context.__aenter__.assert_awaited_once()
         context.__aexit__.assert_awaited_once()
         restore.assert_called_once()

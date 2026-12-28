@@ -1,5 +1,5 @@
 [Unit]
-Description=Friday Telegram photo publisher
+Description=Friday Telegram scheduler
 Wants=network-online.target
 After=network-online.target
 StartLimitIntervalSec=300
@@ -21,6 +21,8 @@ KillSignal=SIGTERM
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=fridayscripts
+StateDirectory=fridayscripts
+StateDirectoryMode=0700
 UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
